@@ -1,0 +1,22 @@
+DC34 badge extraction source
+Copyright 2026 Andrew MacPherson
+
+The MIT license in LICENSE applies to Andrew MacPherson's original code in this
+repository. The xous-core patch is distributed under Apache-2.0; its full text is
+in LICENSE-APACHE-2.0. No license is asserted over upstream context.
+
+Upstream references:
+
+- xous-core, https://github.com/betrusted-io/xous-core
+  Base revision: 8964027fff25f8b85d3d3c63933d365ac7614523
+  Upstream license: Apache-2.0 (LICENSE-APACHE-2.0)
+- dc34-console, https://github.com/bunnie/dc34-console
+  Base revision: bf64e03f019532cca5055fcdbe51977d572e3630
+  No repository-wide license was present at the reviewed revision; its source
+  is not redistributed here.
+- dc34-api, https://github.com/bunnie/dc34-api
+  Base revision: 617f0f3dff3cea1e9421d766b19664f5bec9a54b
+- nastea1/dc34badge, https://github.com/nastea1/dc34badge
+  Prior loader foothold and bare-metal extraction research.
+
+No prebuilt firmware is covered by this repository's MIT license.

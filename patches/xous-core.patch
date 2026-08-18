@@ -1,0 +1,160 @@
+diff --git a/services/pddb/src/api.rs b/services/pddb/src/api.rs
+index d7652991d59bc97f2a37649c4a17566519dd753b..376f2b0f34e38aeb0e29f0ac679e1475e25bb394 100644
+--- a/services/pddb/src/api.rs
++++ b/services/pddb/src/api.rs
+@@ -258,6 +258,12 @@ pub(crate) enum Opcode {
+     /// Prune the cache. Used mainly for diagnostics.
+     Prune = 56,
+ 
++    /// Extractor-only atomic read of the existing `.System` `dc34/k0` key.
++    /// Does not publish a mount or call format/create/sync/write; legacy
++    /// key-wrap migration may be decoded in RAM but is not persisted.
++    #[cfg(feature = "gen2")]
++    ExtractK0ReadOnly = 57,
++
+     /// This key type could not be decoded
+     InvalidOpcode = u32::MAX as _,
+ }
+@@ -269,6 +275,21 @@ pub(crate) enum PollOp {
+ }
+ 
+ pub type ApiToken = [u32; 3];
++
++#[cfg(feature = "gen2")]
++#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
++pub struct K0ReadOnlyRequest {
++    pub result: PddbRequestCode,
++    pub k0: [u8; 32],
++}
++
++#[cfg(feature = "gen2")]
++impl K0ReadOnlyRequest {
++    pub fn new() -> Self {
++        Self { result: PddbRequestCode::Uninit, k0: [0u8; 32] }
++    }
++}
++
+ #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+ #[repr(C)]
+ pub struct PddbBasisList {
+diff --git a/services/pddb/src/backend/hw.rs b/services/pddb/src/backend/hw.rs
+index e7f796d9030b1de0ecd2212ae6b7adecdaddbe93..74b8c4d3e1dc4398fcc23be9d354bf88d88290c0 100644
+--- a/services/pddb/src/backend/hw.rs
++++ b/services/pddb/src/backend/hw.rs
+@@ -972,7 +972,17 @@ impl PddbOs {
+         self.try_login()
+     }
+ 
++    #[cfg(feature = "gen2")]
++    pub(crate) fn ensure_password_read_only(&mut self) -> PasswordState {
++        self.rootkeys.ensure_password();
++        self.try_login_inner(false)
++    }
++
+     pub(crate) fn try_login(&mut self) -> PasswordState {
++        self.try_login_inner(true)
++    }
++
++    fn try_login_inner(&mut self, allow_migration: bool) -> PasswordState {
+         use aes::cipher::KeyInit;
+         if self.system_basis_key.is_none() || self.cipher_ecb.is_none() {
+             let scd = self.static_crypto_data_get();
+@@ -1018,7 +1028,7 @@ impl PddbOs {
+                         log::warn!("pt key migration required");
+                         syskey_pt.copy_from_slice(&key);
+                         new_crypto_keys.system_key_pt.copy_from_slice(&upgrade);
+-                        keys_updated = true;
++                        keys_updated = allow_migration;
+                     }
+                     _ => {
+                         log::error!("Couldn't unwrap our system key: {:?}", e);
+@@ -1034,7 +1044,7 @@ impl PddbOs {
+                         log::warn!("data key migration required");
+                         syskey.copy_from_slice(&key);
+                         new_crypto_keys.system_key.copy_from_slice(&upgrade);
+-                        keys_updated = true;
++                        keys_updated = allow_migration;
+                     }
+                     _ => {
+                         log::error!("Couldn't unwrap our system key: {:?}", e);
+diff --git a/services/pddb/src/lib.rs b/services/pddb/src/lib.rs
+index 7b873ede24cf458bfcfc010bb01b19eb16361700..14d3209bd5593b51905c7e053da680144b51af51 100644
+--- a/services/pddb/src/lib.rs
++++ b/services/pddb/src/lib.rs
+@@ -233,6 +233,27 @@ impl Pddb {
+         }
+     }
+ 
++    /// Atomically read the existing `.System` `dc34/k0` value without
++    /// publishing a mount or invoking a persistent storage-write path.
++    #[cfg(feature = "gen2")]
++    pub fn extract_k0_read_only(&self) -> Result<[u8; 32]> {
++        let mut buf = Buffer::into_buf(K0ReadOnlyRequest::new())
++            .map_err(|_| Error::new(ErrorKind::Other, "couldn't serialize K0 request"))?;
++        buf.lend_mut(self.conn, Opcode::ExtractK0ReadOnly.to_u32().unwrap())
++            .map_err(|_| Error::new(ErrorKind::Other, "couldn't execute K0 request"))?;
++        let response = buf
++            .to_original::<K0ReadOnlyRequest, _>()
++            .map_err(|_| Error::new(ErrorKind::Other, "couldn't deserialize K0 response"))?;
++        match response.result {
++            PddbRequestCode::NoErr => Ok(response.k0),
++            PddbRequestCode::NotFound => Err(Error::new(ErrorKind::NotFound, "dc34/k0 not found")),
++            PddbRequestCode::AccessDenied => {
++                Err(Error::new(ErrorKind::PermissionDenied, "existing PDDB did not authenticate"))
++            }
++            _ => Err(Error::new(ErrorKind::Other, "read-only K0 extraction failed")),
++        }
++    }
++
+     /// Unmounts the PDDB. First attempts to unmount any open secret bases, and then finally unmounts
+     /// the system basis. Returns `true` on success, `false` on failure.
+     pub fn try_unmount(&self) -> bool {
+diff --git a/services/pddb/src/main.rs b/services/pddb/src/main.rs
+index b3cf98c935f1242e57de6017b0428aed2f6bc41c..4492fad4a913b9659a974ce2dbce14509450eb1f 100644
+--- a/services/pddb/src/main.rs
++++ b/services/pddb/src/main.rs
+@@ -864,6 +864,44 @@ fn wrapped_main() -> ! {
+                     }
+                 })
+             }
++            #[cfg(feature = "gen2")]
++            Opcode::ExtractK0ReadOnly => {
++                let mut buffer =
++                    unsafe { Buffer::from_memory_message_mut(msg.body.memory_message_mut().unwrap()) };
++                let mut request = buffer.to_original::<K0ReadOnlyRequest, _>().unwrap();
++                request.result = if basis_cache.basis_count() != 0 {
++                    // Refuse an already-published mount: it may include shadowing
++                    // bases or concurrent writers outside this transaction.
++                    PddbRequestCode::AccessDenied
++                } else if pddb_os.ensure_password_read_only() != PasswordState::Correct {
++                    PddbRequestCode::AccessDenied
++                } else if let Some(system_basis) = pddb_os.pddb_mount() {
++                    let mut private_cache = BasisCache::new();
++                    private_cache.basis_add(system_basis);
++                    let mut probe = [0u8; 33];
++                    match private_cache.key_read(
++                        &mut pddb_os,
++                        "dc34",
++                        "k0",
++                        &mut probe,
++                        None,
++                        Some(PDDB_DEFAULT_SYSTEM_BASIS),
++                    ) {
++                        Ok(32) => {
++                            request.k0.copy_from_slice(&probe[..32]);
++                            PddbRequestCode::NoErr
++                        }
++                        Ok(_) => PddbRequestCode::InternalError,
++                        Err(error) if error.kind() == ErrorKind::NotFound => PddbRequestCode::NotFound,
++                        Err(_) => PddbRequestCode::InternalError,
++                    }
++                    // Dropping this private cache does not call sync or expose a
++                    // key token; all reconstructed state remains RAM-only.
++                } else {
++                    PddbRequestCode::NotFound
++                };
++                buffer.replace(request).unwrap();
++            }
+             #[cfg(feature = "gen1")]
+             Opcode::TryMount => xous::msg_blocking_scalar_unpack!(msg, _, _, _, _, {
+                 let llio = llio::Llio::new(&xns);
